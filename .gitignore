@@ -1,0 +1,12 @@
+# Only these files may ever be committed. Everything else is ignored.
+*
+!.gitignore
+!README.md
+!app.enc
+!docs/
+!docs/index.html
+!docs/privacy.html
+!docs/terms.html
+!.github/
+!.github/workflows/
+!.github/workflows/ios.yml

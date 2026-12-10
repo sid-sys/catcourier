@@ -1,0 +1,141 @@
+name: iOS
+
+# Started by hand only: Actions > iOS > Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'check = test the setup only. build = make the app and send it to TestFlight'
+        type: choice
+        options: [check, build]
+        default: check
+      build_name:
+        description: 'Version name, for example 1.0.0 (build only)'
+        required: false
+      build_number:
+        description: 'Build number, for example 106 (build only)'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode version
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Open the package
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/app"
+          printf '%s\n' "$SOURCE_KEY" > "$RUNNER_TEMP/k"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in app.enc -pass "file:$RUNNER_TEMP/k" | tar -xzf - -C "$RUNNER_TEMP/app"
+          rm "$RUNNER_TEMP/k"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.1'
+          channel: stable
+
+      # Logs of a public repository can be read by anyone, so the tool output
+      # goes to a file and is not printed.
+      - name: Get packages and check the code
+        working-directory: ${{ runner.temp }}/app
+        run: |
+          flutter pub get > "$RUNNER_TEMP/log.txt" 2>&1 || { echo "pub get failed"; exit 1; }
+          flutter analyze lib >> "$RUNNER_TEMP/log.txt" 2>&1 || { echo "code check failed"; exit 1; }
+          echo "OK"
+
+      - name: Check the Apple settings
+        if: inputs.mode == 'build'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          IOS_MAPS_KEY: ${{ secrets.IOS_MAPS_KEY }}
+          IOS_REVENUECAT_KEY: ${{ secrets.IOS_REVENUECAT_KEY }}
+          BUILD_NAME: ${{ inputs.build_name }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          missing=0
+          for n in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 IOS_MAPS_KEY IOS_REVENUECAT_KEY BUILD_NAME BUILD_NUMBER; do
+            if [ -z "${!n}" ]; then echo "Missing: $n"; missing=1; fi
+          done
+          exit $missing
+
+      - name: Build and send to TestFlight
+        if: inputs.mode == 'build'
+        working-directory: ${{ runner.temp }}/app
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          IOS_MAPS_KEY: ${{ secrets.IOS_MAPS_KEY }}
+          IOS_REVENUECAT_KEY: ${{ secrets.IOS_REVENUECAT_KEY }}
+          BUILD_NAME: ${{ inputs.build_name }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          LOG="$RUNNER_TEMP/log.txt"
+          KEYFILE="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$ASC_KEY_P8" > "$KEYFILE"
+          printf '%s\n' "$IOS_MAPS_KEY" > ios/Runner/.env
+          sh ios/scripts/inject_maps_key.sh >> "$LOG" 2>&1 || { echo "map key step failed"; exit 1; }
+
+          flutter build ios --config-only --release --no-codesign \
+            --build-name="$BUILD_NAME" --build-number="$BUILD_NUMBER" \
+            --dart-define=STORE=true \
+            --dart-define=ROUTES_KEY="$IOS_MAPS_KEY" \
+            --dart-define=REVENUECAT_KEY="$IOS_REVENUECAT_KEY" >> "$LOG" 2>&1 || { echo "flutter setup failed"; exit 1; }
+
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$KEYFILE" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+
+          xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/app.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Automatic "${AUTH[@]}" archive >> "$LOG" 2>&1 \
+            || { echo "archive failed"; grep -E "^error:|error: (No |Signing|Provisioning)" "$LOG" | head -5; exit 1; }
+          echo "Archive made"
+
+          cat > "$RUNNER_TEMP/export.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          PLIST
+
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist" -exportPath "$RUNNER_TEMP/out" "${AUTH[@]}" >> "$LOG" 2>&1 \
+            || { echo "upload failed"; grep -E "error" "$LOG" | tail -5; exit 1; }
+          echo "Sent to TestFlight: $BUILD_NAME ($BUILD_NUMBER)"
+          rm -f "$KEYFILE" ios/Runner/.env
+
+      # If something failed, keep the full log, locked with the same password.
+      - name: Lock the log
+        if: failure()
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_KEY }}
+        run: |
+          [ -f "$RUNNER_TEMP/log.txt" ] || exit 0
+          printf '%s\n' "$SOURCE_KEY" > "$RUNNER_TEMP/k"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$RUNNER_TEMP/log.txt" -out log.enc -pass "file:$RUNNER_TEMP/k"
+          rm "$RUNNER_TEMP/k"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: locked-log
+          path: log.enc
+          if-no-files-found: ignore
+          retention-days: 5
